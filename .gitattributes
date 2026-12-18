@@ -1,0 +1,6 @@
+* text=auto
+*.ico binary
+*.py text eol=lf
+*.cs text eol=lf
+*.ps1 text eol=lf
+*.xaml text eol=lf

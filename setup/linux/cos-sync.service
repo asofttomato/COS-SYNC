@@ -1,0 +1,11 @@
+[Unit]
+Description=COS-SYNC cloud synchronization
+ConditionPathExists=/usr/lib/cos-sync/core/worker.py
+ConditionPathExists=!/run/cos-sync-package-transition
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/lib/cos-sync/core/worker.py --scheduled
+
+[Install]
+WantedBy=default.target

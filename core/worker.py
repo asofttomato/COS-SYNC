@@ -1,6 +1,8 @@
 """Single sync entry point for the scheduler and the desktop client."""
 import argparse
 import json
+import os
+import sys
 import subprocess
 import time
 
@@ -40,8 +42,14 @@ def run(root, approval='', scheduled=False, preference=''):
             save(path, dict(id=fingerprint, binding=binding, message=str(exc), plan=exc.plan,
                             details=exc.details, choice=exc.choice, seen=seen))
             status.update(outcome='blocked', error=str(exc))
-            if not seen and (cfg.APP/'COS-SYNC.exe').exists() and root == cfg.ROOT:
-                subprocess.Popen([str(cfg.APP/'COS-SYNC.exe'),'--tray'])
+            if not seen and root == cfg.ROOT:
+                if cfg.LINUX and (cfg.APP/'desktop/linux/client.py').is_file() and (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+                    try:
+                        subprocess.Popen([sys.executable, str(cfg.APP/'desktop/linux/client.py'), '--tray'], start_new_session=True)
+                    except OSError:
+                        pass
+                elif not cfg.LINUX and (cfg.APP/'COS-SYNC.exe').exists():
+                    subprocess.Popen([str(cfg.APP/'COS-SYNC.exe'),'--tray'])
         except Exception as exc:
             status['error'] = str(exc)
         finally:
@@ -65,6 +73,8 @@ if __name__ == '__main__':
     if not cfg.INSTALLED:
         raise SystemExit('请通过安装助手部署正式版。')
     try:
+        if cfg.LINUX:
+            cfg.bootstrap(cfg.ROOT)
         result = run(cfg.ROOT, '' if args.approve == '-' else args.approve, args.scheduled, args.prefer if args.prefer != "-" else "")
     except Exception as exc:
         with (cfg.ROOT/'Logs/launcher.log').open('a', encoding='utf-8') as log:

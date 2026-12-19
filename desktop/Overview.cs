@@ -40,6 +40,7 @@ internal sealed partial class Client {
         Find<CheckBox>("Login").IsChecked=B(c,"sync_on_login");
         Find<CheckBox>("Startup").IsChecked=B(c,"app_autostart");
         Find<TextBox>("Local").Text=S(c,"sync_local");
+        Find<CheckBox>("SharedNtfs").IsChecked=B(c,"shared_ntfs");
         foreach(var id in new[]{"Bucket","Region","Prefix"}) Find<TextBox>(id).Text=S(cloud,id.ToLowerInvariant());
         Find<TextBox>("Interval").Text=S(c,"interval_minutes");
         Find<TextBox>("Days").Text=S(c,"recovery_days");Find<TextBox>("Capacity").Text=S(c,"recovery_mib");Find<TextBox>("Bandwidth").Text=S(c,"bandwidth_mib");

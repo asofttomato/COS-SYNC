@@ -9,10 +9,11 @@ from pathlib import Path
 import app_config
 import app_scheduler
 from app_config import DEMO, SCRIPT, validate_local
-from safety import lock_status
+from safety import lock_status, SHARED
 import usage_store
 from cos_lock import Cos
 from sync_runtime import local_lock, process_alive, save
+from shared_history import physical_identity
 
 
 def read_json(path, default=None):
@@ -44,7 +45,7 @@ class Control:
                 'last': read_json(self.root / 'Logs/status.json', {}), 'usage': usage_store.summary(self.root),
                 'service': {'memory': usage_store.memory_bytes(), 'uptime': time.time() - self.started,
                             'root': str(self.root), 'platform': 'Windows' if os.name == "nt" else 'Linux',
-                            'scheduler': 'Windows', 'next': next_at if settings['schedule_enabled'] else None}}
+                            'scheduler': 'systemd' if app_config.LINUX else 'Windows', 'next': next_at if settings['schedule_enabled'] else None}}
 
     def sync(self, approval="", preference=""):
         if self.state()['progress'].get('running'):
@@ -107,14 +108,25 @@ class Control:
         with local_lock(self.root):
             settings = app_config.load(self.root)
             validate_local(path, False)
-            if Path(settings['local']).resolve() != path and data.get('confirmed') is not True:
+            shared = data.get('shared_ntfs', settings.get('shared_ntfs', False))
+            if not isinstance(shared, bool):
+                raise ValueError('共享 NTFS 设置无效。')
+            if (path/SHARED/'history.json').exists() and not shared:
+                raise ValueError('此目录已有双系统共享历史，请保持共享模式。')
+            if (Path(settings['local']).resolve() != path or shared != settings.get('shared_ntfs', False)) and data.get('confirmed') is not True:
                 raise ValueError('更换目录需要确认：首次同步合并两端文件，同名冲突需选择保留哪一端。')
             if Path(value).is_symlink() or (hasattr(Path(value), 'is_junction') and Path(value).is_junction()):
                 raise ValueError('请选择实际文件夹，避免链接目录。')
-            path.mkdir(parents=True, exist_ok=True)
+            if shared:
+                if not path.is_dir():
+                    raise ValueError('请先挂载共享 NTFS 磁盘并选择已存在的目录。')
+                physical_identity(path)
+            else:
+                path.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryFile(dir=path):
                 pass
             settings['sync_local'] = str(path)
+            settings['shared_ntfs'] = shared
             if not settings['demo']:
                 settings.update(local=str(path), paused=True)
             save(self.root / 'Config/desktop.json', settings)
@@ -197,7 +209,10 @@ class Control:
             raise ValueError('未知位置。')
         if not folder.is_dir():
             raise ValueError('目录已丢失，不会自动重建。')
-        os.startfile(str(folder))
+        if app_config.LINUX:
+            subprocess.Popen(['xdg-open', str(folder)], start_new_session=True)
+        else:
+            os.startfile(str(folder))
         return {'message': '已打开文件夹。'}
 
     def manage(self, action, data):

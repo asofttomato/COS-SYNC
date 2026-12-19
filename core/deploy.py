@@ -11,7 +11,8 @@ import sys
 import control_service  # Verify imports before switching the active version.
 import time
 import uuid
-import winreg
+if os.name == "nt":
+    import winreg
 
 import app_config as cfg
 import app_scheduler as scheduler
@@ -20,8 +21,11 @@ from sync_runtime import local_lock, save
 
 LINKS = ('COS-SYNC.lnk','COSserver.lnk','立即同步.lnk')
 OLD_CMDS = ('Update-Windows.cmd','Uninstall-Windows.cmd')
-RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
-NO_WINDOW = subprocess.CREATE_NO_WINDOW
+UNINSTALL_KEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\COS-SYNC'
+UNINSTALLER = 'COS-Uninstall.exe'
+INSTALL_FILES = (*LINKS, *OLD_CMDS, UNINSTALLER, 'Config/desktop.json', 'Config/uninstalled.json')
+RUN_KEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run'
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def read(path):
@@ -45,9 +49,11 @@ def plan(root):
         old = read(current)
         if old.get('demo') or old.get('machine') != cfg.machine() or Path(old['home']) != root:
             raise ValueError('此安装来自其他位置或机器，拒绝复用历史。')
-        if version(old['release']) >= version(cfg.VERSION):
+        removed = root/'Config/uninstalled.json'
+        reinstall = removed.is_file() and read(removed) == {'release':old['release'], 'home':str(root), 'machine':cfg.machine()}
+        if version(old['release']) > version(cfg.VERSION) or (version(old['release']) == version(cfg.VERSION) and not reinstall):
             raise ValueError('已安装相同或更高版本。')
-        return {**old,'release':cfg.VERSION}, None, old['release']
+        return {**old,'release':cfg.VERSION, **({'paused':True} if reinstall else {})}, None, old['release']
     if not legacy.exists():
         if any((root/p).exists() for p in ['Config/rclone.conf','Config/Profiles']) or any((root/'Cache').glob('Bisync-*')):
             raise ValueError('检测到无主配置或同步清单，请恢复原配置后升级。')
@@ -133,17 +139,42 @@ if ($task -and ($task.Actions.WorkingDirectory -ne {quote(root)} -or $task.State
 """
 
     def snapshot(self, backup):
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,RUN_KEY) as reg:
-            try:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,RUN_KEY) as reg:
                 raw,kind=winreg.QueryValueEx(reg,scheduler.AUTOSTART_NAME)
                 if str(self.root).casefold()+'\\' not in raw.casefold():
                     raise ValueError('其他安装占用了登录启动项。')
                 save(backup/'startup.json',[raw,kind])
-            except FileNotFoundError:
-                pass
+        except FileNotFoundError:
+            pass
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,UNINSTALL_KEY) as key:
+                location=winreg.QueryValueEx(key,'InstallLocation')[0]
+                if Path(location).resolve()!=self.root:
+                    raise ValueError('已有另一份已注册的 COS-SYNC 安装。')
+                values=[winreg.EnumValue(key,i) for i in range(winreg.QueryInfoKey(key)[1])]
+                save(backup/'registration.json',values)
+        except FileNotFoundError:
+            pass
         scheduler.ps(self.common+f"""
 if ($task) {{Export-ScheduledTask -TaskName $name -TaskPath '\\' | Set-Content -LiteralPath {quote(backup/'task.xml')} -Encoding Unicode}}
+$link=Join-Path ([Environment]::GetFolderPath('Programs')) 'COS-SYNC.lnk'
+if (Test-Path -LiteralPath $link) {{Copy-Item -LiteralPath $link -Destination {quote(backup/'start-menu.lnk')} -Force}}
 """)
+
+    def register(self):
+        root=self.root
+        shutil.copy2(cfg.APP/'COS-Setup.exe', root/UNINSTALLER)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER,UNINSTALL_KEY) as key:
+            values = {'DisplayName':'COS-SYNC', 'DisplayVersion':cfg.VERSION,
+                      'Publisher':'COS-SYNC', 'InstallLocation':str(root),
+                      'DisplayIcon':str(cfg.APP/'COS-SYNC.exe')+',0',
+                      'UninstallString':subprocess.list2cmdline([str(root/UNINSTALLER),'--uninstall']),
+                      'URLInfoAbout':'https://github.com/asofttomato/COS-SYNC'}
+            for name,value in values.items():
+                winreg.SetValueEx(key,name,0,winreg.REG_SZ,value)
+            for name in ('NoModify','NoRepair'):
+                winreg.SetValueEx(key,name,0,winreg.REG_DWORD,1)
 
     def apply(self, settings):
         root=self.root
@@ -170,8 +201,20 @@ $l.IconLocation={quote(str(target)+',0')}
 $l.WorkingDirectory={quote(root)}
 $l.Save()
 """
+        script+=f"""
+$l=$w.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'COS-SYNC.lnk'))
+$l.TargetPath={quote(target)}
+$l.WorkingDirectory={quote(root)}
+$l.IconLocation={quote(str(target)+',0')}
+$l.Save()
+"""
         scheduler.ps(script)
+        # Existing triggers are retained. A reinstall after uninstall must recreate
+        # the absent task using the saved settings.
+        if (root/'Config/uninstalled.json').exists():
+            scheduler.configure(root,settings,worker)
         scheduler.set_app_autostart(settings['app_autostart'])
+        self.register()
 
     def restore(self,backup):
         if (backup/'task.xml').exists():
@@ -185,6 +228,48 @@ Register-ScheduledTask -TaskName $name -TaskPath '\\' -Xml $xml -Force | Out-Nul
                 winreg.SetValueEx(reg,scheduler.AUTOSTART_NAME,0,kind,raw)
         else:
             scheduler.set_app_autostart(False)
+        if not (backup/'task.xml').exists():
+            scheduler.ps(self.common+"\nif ($task) {Unregister-ScheduledTask -TaskName $name -TaskPath '\\' -Confirm:$false}\n")
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER,UNINSTALL_KEY)
+        except FileNotFoundError:
+            pass
+        if (backup/'registration.json').exists():
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER,UNINSTALL_KEY) as key:
+                for name,value,kind in read(backup/'registration.json'):
+                    winreg.SetValueEx(key,name,0,kind,value)
+        scheduler.ps(f"""
+$link=Join-Path ([Environment]::GetFolderPath('Programs')) 'COS-SYNC.lnk'
+if (Test-Path -LiteralPath {quote(backup/'start-menu.lnk')}) {{
+ Copy-Item -LiteralPath {quote(backup/'start-menu.lnk')} -Destination $link -Force
+}} elseif (Test-Path -LiteralPath $link) {{ Remove-Item -LiteralPath $link -Force }}
+""")
+
+    def uninstall(self):
+        # Check task and registry ownership before removing any integration.
+        root=self.root
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,RUN_KEY) as key:
+                raw,_=winreg.QueryValueEx(key,scheduler.AUTOSTART_NAME)
+                if str(root).casefold()+'\\' not in raw.casefold():
+                    raise ValueError('登录启动项属于其他安装。')
+        except FileNotFoundError:
+            pass
+        prefix = str(root)+'\\'
+        scheduler.ps(self.common+f"""
+if ($task) {{ Unregister-ScheduledTask -TaskName $name -TaskPath '\\' -Confirm:$false }}
+$link=Join-Path ([Environment]::GetFolderPath('Programs')) 'COS-SYNC.lnk'
+if (Test-Path -LiteralPath $link) {{
+ $w=New-Object -ComObject WScript.Shell
+ $target=$w.CreateShortcut($link).TargetPath
+ if ($target.StartsWith({quote(prefix)},[StringComparison]::OrdinalIgnoreCase)) {{
+  Remove-Item -LiteralPath $link -Force
+ }}
+}}
+""")
+        scheduler.set_app_autostart(False)
+        for name in (*LINKS,*OLD_CMDS):
+            (root/name).unlink(missing_ok=True)
 
 
 def restore(root, windows):
@@ -194,7 +279,7 @@ def restore(root, windows):
         raise ValueError('升级记录无效。')
     backup=root/'Config'/name
     meta=read(backup/'snapshot.json')
-    for rel in (*LINKS,*OLD_CMDS,'Config/desktop.json'):
+    for rel in INSTALL_FILES:
         if (backup/rel).is_file():
             shutil.copy2(backup/rel,root/rel)
         elif rel not in OLD_CMDS:
@@ -215,7 +300,7 @@ def activate(root,windows):
     settings,adoption,prior=plan(root)
     backup=root/'Config'/('upgrade-'+uuid.uuid4().hex)
     (backup/'Config').mkdir(parents=True)
-    for rel in (*LINKS,*OLD_CMDS,'Config/device.json','Config/desktop.json'):
+    for rel in (*INSTALL_FILES,'Config/device.json'):
         if (root/rel).is_file():
             shutil.copy2(root/rel,backup/rel)
     if adoption:
@@ -237,11 +322,28 @@ def activate(root,windows):
         if cfg.INSTALLED and root == cfg.ROOT:
             if not all((root/name).is_file() for name in LINKS):
                 raise RuntimeError('快捷方式未能写入，取消此次升级。')
+        (root/'Config/uninstalled.json').unlink(missing_ok=True)
         marker.unlink()
     except Exception:
         restore(root,windows)
         raise
     return prior
+
+
+def uninstall(root, windows=None):
+    if root != cfg.ROOT or not cfg.INSTALLED:
+        raise ValueError('卸载目录与当前安装不一致。')
+    config=root/'Config/desktop.json'
+    with local_lock(root):
+        settings=read(config)
+        if (settings.get('release') != cfg.VERSION or settings.get('machine') != cfg.machine() or
+                Path(settings.get('home','')) != root or (root/'Config/updating.json').exists()):
+            raise ValueError('无法验证安装身份，拒绝卸载。')
+        # Keep the data and history for a later installation. Stop scheduled
+        # work before publishing a successful uninstallation marker.
+        save(config,{**settings,'paused':True})
+        (windows or Windows(root)).uninstall()
+        save(root/'Config/uninstalled.json',{'release':cfg.VERSION,'home':str(root),'machine':cfg.machine()})
 
 
 def install(root):
@@ -266,11 +368,14 @@ def install(root):
 if __name__=='__main__':
     args=argparse.ArgumentParser()
     args.add_argument('--check',type=Path)
+    args.add_argument('--uninstall',action='store_true')
     opt=args.parse_args()
     try:
         if opt.check:
             settings,adoption,prior=plan(opt.check.resolve())
             print('from',prior,'to',cfg.VERSION,'reuse_baseline',bool(adoption),'paused',settings['paused'])
+        elif opt.uninstall:
+            uninstall(cfg.ROOT)
         else:
             install(cfg.ROOT)
     except Exception as exc:

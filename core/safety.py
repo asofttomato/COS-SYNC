@@ -2,6 +2,7 @@
 import ast
 import hashlib
 import json
+import math
 import re
 import time
 from email.utils import parsedate_to_datetime
@@ -11,6 +12,7 @@ from cos_lock import Cos, CONTROL
 
 MARKER = '.rclone-sync-marker'
 OWNER = '.cos-sync-owner'
+SHARED = '.cos-sync-state'
 MIN_LOCK_SECONDS = 2 * 3600
 
 
@@ -33,11 +35,12 @@ class Sandbox:
         self.cloud = cfg.DEMO / 'Cloud'
 
     def checked(self, method, key, allowed=(), data=None):
-        if key != MARKER:
+        if key != MARKER and not re.fullmatch(re.escape(CONTROL)+r'/shared-[a-f0-9]{32}\.json', key):
             raise ValueError('无效的沙盒控制文件')
         path = self.cloud / key
         if method == 'GET':
             return (200, path.read_bytes()) if path.exists() else (404, b'')
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return 200, b''
 
@@ -116,12 +119,19 @@ def check_identity(engine):
         raise Risk(str(exc)) from exc
     if not local.is_dir() or local.resolve() != local:
         raise Risk('本地目录缺失或被重定向。请检查硬盘和盘符，不要新建空目录。')
-    identity = dict(root=str(engine.root.resolve()).casefold(), folder=str(local.stat().st_ino),
+    root_name = str(engine.root.resolve())
+    if not cfg.LINUX:
+        root_name = root_name.casefold()
+    identity = dict(root=root_name, folder=str(local.stat().st_ino),
                     disk=str(local.stat().st_dev), binding=engine.scope)
+    if engine.ntfs_encoding:
+        identity['local_encoding'] = 'Slash,Dot,Colon'
     owner = local / OWNER
-    owner_id = digest(str(engine.root.resolve()).casefold())
+    if not engine.shared and (local/SHARED/'history.json').exists():
+        raise Risk('此目录已有共享历史，请启用双系统共享模式。')
+    owner_id = digest(root_name)
     if owner.exists() and (owner.is_symlink() or owner.read_text() != owner_id):
-        raise Risk('此目录已由另一份客户端管理，请先核实 D、E 盘的安装位置。')
+        raise Risk('此目录已由另一份客户端管理，请先核实各客户端的安装位置。')
     if engine.status_file.exists():
         stored = json.loads(engine.status_file.read_text(encoding='utf-8'))
         adopting = stored.pop('adopt',False)
@@ -160,15 +170,29 @@ def guard(engine, left, right, approval, preference=""):
     hard = False
     for files in (left, right):
         files.pop(MARKER, None)
-    if initial:
+    if engine.shared and any(name.split('/')[0].casefold() == SHARED for name in left.keys() | right.keys()):
+        raise Risk('数据中存在与共享历史保留目录重名的路径，请先改名。')
+    if initial or engine.shared:
         folded = {}
         for name in left.keys() | right.keys():
             if folded.setdefault(name.casefold(),name) != name:
                 raise Risk('存在仅大小写不同的路径，Windows 无法安全合并。请先改名。')
+        if engine.shared:
+            components = {}
+            reserved = re.compile(r'(?i)^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$')
+            for name in left.keys() | right.keys():
+                parts = name.split('/')
+                if any(reserved.fullmatch(part.rstrip(' .').split('.')[0]) for part in parts):
+                    raise Risk('共享目录存在 Windows 保留设备名称，请先改名。')
+                for i in range(1, len(parts)+1):
+                    prefix = '/'.join(parts[:i])
+                    if components.setdefault(prefix.casefold(), prefix) != prefix:
+                        raise Risk('共享目录存在大小写冲突，请先整理文件或目录名称。')
         for name in folded:
             parts = name.split('/')
             if any('/'.join(parts[:i]) in folded for i in range(1,len(parts))):
                 raise Risk('同一路径在两端分别为文件和目录，请先改名。')
+    if initial:
         for name in sorted(left.keys() & right.keys()):
             hashes = [items[name].get('Hashes', {}).get('md5') for items in (left, right)]
             if not all(hashes):
@@ -185,16 +209,22 @@ def guard(engine, left, right, approval, preference=""):
     else:
         for side, files, title, dest in [(1,left,'本地','云端'),(2,right,'云端','本地')]:
             prior = baseline(engine.state, side)
+            if engine.exclude_shared and any(name.split('/')[0].casefold() == SHARED for name in prior):
+                raise Risk('历史中存在与共享控制路径重名的数据，请先在原模式下整理。')
             lost = sorted(prior.keys() - files.keys())
+            if lost and engine.encoding_migration:
+                raise Risk('切换共享文件名编码时发现旧清单有缺失项，请先在原模式下同步并核对名称。')
             count = len(lost)
+            if count and engine.shared_handoff:
+                engine.handoff_max_delete = max(engine.handoff_max_delete, math.ceil(100*count/len(prior)))
             size = sum(prior[name] for name in lost)
-            if count and (count == len(prior) or count >= 20 or
+            if count and (engine.shared_handoff or count == len(prior) or count >= 20 or
                           (count >= 3 and count * 5 >= len(prior)) or size >= 512*1024**2):
                 warnings.append(f'{title}缺少 {count}/{len(prior)} 个文件，可能删除{dest}副本（{size/1024**2:.1f} MiB）。')
                 details.append((title+'缺失', lost))
                 hard |= count == len(prior) or count*2 > len(prior)+1
     if warnings:
-        plan = digest([engine.scope, initial, details,
+        plan = digest([engine.scope, initial, details, *([engine.shared_generation] if engine.shared else []),
                        *[{k:[v['Size'], v.get('Hashes')] for k,v in fs.items()} for fs in (left,right)]])
         if hard or approval != plan or (conflicts and preference not in ('local','cloud')):
             lines = [f'{label}  {name}' for label, names in details for name in names]

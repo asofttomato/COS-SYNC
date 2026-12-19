@@ -80,7 +80,7 @@ internal sealed partial class Client {
     async Task Start(bool hidden) {
         {
             tray.Icon=System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
-            tray.Text="COS-SYNC · 3.0.0";
+            tray.Text="COS-SYNC · 3.1.0";
             var menu=new Forms.ContextMenuStrip();
             menu.Items.Add("打开客户端",null,(s,e)=>Show());
             menu.Items.Add("立即同步",null,(s,e)=>Act("sync"));
@@ -157,8 +157,8 @@ internal sealed partial class Client {
             case "startup":data=new {enabled=Check("Startup")};break;
             case "advanced":data=new {recovery_days=Number("Days"),recovery_mib=Number("Capacity"),bandwidth_mib=double.Parse(Input("Bandwidth"))};break;
             case "local":
-                if(!Confirm("保存同步目录 "+Input("Local")+"？\n切换真实目录将使用单独的同步历史。"))return;
-                data=new {local=Input("Local"),confirmed=true};break;
+                if(!Confirm("保存同步目录 "+Input("Local")+"？\n"+(Check("SharedNtfs")?"共享模式将使用 NTFS 目录内的共同历史。请确认两端使用同一目录和云端位置。":"切换真实目录将使用单独的同步历史。")))return;
+                data=new {local=Input("Local"),confirmed=true,shared_ntfs=Check("SharedNtfs")};break;
             case "test":case "cloud":
                 if(action=="cloud"&&!Confirm("连接到 "+Input("Bucket")+"/"+Input("Prefix")+"？\n核对已保存的同步目录后再恢复同步。"))return;
                 data=new {bucket=Input("Bucket"),prefix=Input("Prefix"),region=Input("Region"),access_id=Find<PasswordBox>("Id").Password,secret=Find<PasswordBox>("Secret").Password,confirmed=true};break;
@@ -173,15 +173,10 @@ internal sealed partial class Client {
                 if(reviewed==""||!Confirm(Find<TextBlock>("Risk").Text+"\n\n"+message+"\n确认已核对清单并开始同步？"))return;
                 action="sync";data=new {plan=reviewed,preference=preference};break;
             case "update":
-                using(var choose=new Forms.OpenFileDialog{Filter="COS-SYNC 更新包|*.cosupdate",Title="选择签名更新包"}) {
-                    if(choose.ShowDialog()!=Forms.DialogResult.OK)return;
-                    if(!Confirm("将退出客户端并启动更新助手，系统会先校验所选文件。继续？"))return;
-                    var info=new System.Diagnostics.ProcessStartInfo(Path.Combine(root,"COS-Setup.exe"),
-                        "--update \""+choose.FileName+"\" "+System.Diagnostics.Process.GetCurrentProcess().Id);
-                    info.WorkingDirectory=root;
-                    System.Diagnostics.Process.Start(info);
-                    quitting=true;timer.Stop();Application.Current.Shutdown();
-                }return;
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                    "https://github.com/asofttomato/COS-SYNC/releases"){UseShellExecute=true});
+                Note("下载新版 Setup.exe，等待同步完成并退出托盘后运行安装器。");
+                return;
             case "logs":case "errors":
                 var log=S(await bridge.Call("logs"),"text");
                 if(action=="errors")log=String.Join("\n",log.Split('\n').Where(x=>new[]{"error","blocked","critical","失败","异常","拒绝","无法","Error"}.Any(k=>x.IndexOf(k,StringComparison.OrdinalIgnoreCase)>=0)));

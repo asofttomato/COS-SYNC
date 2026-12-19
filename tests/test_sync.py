@@ -136,12 +136,22 @@ class Offline(unittest.TestCase):
 
     def test_dev_task_and_settings(self):
         data=dict(interval_minutes=30,schedule_enabled=True,sync_on_login=True)
-        with patch('app_scheduler.ps') as ps:
-            dispatch(self.control,'schedule',data)
-            script=ps.call_args.args[0]
-            self.assertNotIn("COS-SYNC Dev",script)
-            self.assertIn("COSserver Sync",script)
-            self.assertIn("--scheduled",script)
+        if cfg.LINUX:
+            config = self.root/'xdg-config'
+            with patch('app_scheduler.xdg_config', return_value=config), patch('app_scheduler.systemctl') as ctl:
+                dispatch(self.control,'schedule',data)
+                units = config/'systemd/user'
+                self.assertIn('--scheduled', (units/'cos-sync.service').read_text())
+                self.assertIn('OnActiveSec=30min', (units/'cos-sync.timer').read_text())
+                ctl.assert_any_call('enable', 'cos-sync.service')
+                ctl.assert_any_call('restart', 'cos-sync.timer')
+        else:
+            with patch('app_scheduler.ps') as ps:
+                dispatch(self.control,'schedule',data)
+                script=ps.call_args.args[0]
+                self.assertNotIn("COS-SYNC Dev",script)
+                self.assertIn("COSserver Sync",script)
+                self.assertIn("--scheduled",script)
         with patch('app_scheduler.set_app_autostart') as startup:
             dispatch(self.control,'startup',{'enabled':True})
             startup.assert_called_once_with(True)

@@ -3,17 +3,31 @@ import collections
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from cos_lock import CONTROL
-from safety import Risk, guard, check_identity, make_client, lock_key, OWNER, MARKER
-from sync_runtime import save
+from safety import Risk, guard, check_identity, make_client, lock_key, OWNER, MARKER, SHARED
+from sync_runtime import save, local_lock
+from shared_history import SharedHistory, ENCODING, RCLONE_VERSION
 import app_config
 import usage_store
+
+
+def ntfs_windows_names(path):
+    """Use the effective mount, including nested mounts and bind mounts."""
+    if not app_config.LINUX:
+        return False
+    result = subprocess.run(['findmnt', '--json', '--first-only', '--target', str(path),
+                             '--output', 'FSTYPE,OPTIONS'], capture_output=True, text=True, check=True)
+    mount = json.loads(result.stdout)['filesystems'][0]
+    return mount['fstype'] in ('ntfs3', 'ntfs', 'fuseblk') and 'windows_names' in mount['options'].split(',')
+
 
 GATE = {"engine": "official-bisync", "release": "2.0.1", "message": "Update the COSserver client."}
 
@@ -43,7 +57,13 @@ def trim_recovery(root, days=7, mib=512):
 class Bisync:
     def __init__(self, root, settings):
         self.root, self.settings = root, settings
+        self.shared = settings.get('shared_ntfs', False)
+        self.shared_handoff = False
+        self.handoff_max_delete = 0
+        self.shared_generation = None
+        self.encoding_migration = False
         self.local, self.executable = Path(settings['local']), str(app_config.RCLONE)
+        self.exclude_shared = self.shared or (self.local/SHARED/'Cache/journal.lock').is_file()
         cloud = settings['cloud']
         self.demo = settings['demo']
         self.prefix = '' if self.demo else cloud['prefix']
@@ -58,11 +78,19 @@ class Bisync:
         self.status_file = self.state/'identity.json'
         self.log = root / "Logs/bisync.log"
         self.common = [
-            "--config", "NUL" if self.demo else str(root / "Config/rclone.conf"),
+            "--config", os.devnull if self.demo else str(root / "Config/rclone.conf"),
             "--use-server-modtime", "--fast-list", "--s3-no-check-bucket",
             "--contimeout", "8s", "--timeout", "30s",
             "--retries", "2", "--low-level-retries", "2",
         ]
+        self.ntfs_encoding = ntfs_windows_names(self.local) if self.local.is_dir() else False
+        if self.ntfs_encoding:
+            # Rclone applies encoding to command-line roots as well as file names.
+            if any(char in str(base) for base in (self.local, self.root) for char in (':', '：', '‛')):
+                raise Risk('NTFS 编码模式下同步根目录和配置目录路径不能包含冒号或编码转义符。')
+            self.common += ['--local-encoding', ENCODING if self.shared else 'Slash,Dot,Colon']
+        elif self.shared:
+            self.common += ['--local-encoding', ENCODING]
         self.requests = collections.Counter()
         self.outcome = "synchronized"
         self.metrics = {"bytes": 0, "checks": 0, "transfers": 0, "speed": 0}
@@ -81,12 +109,13 @@ class Bisync:
 
     def command(self, *args):
         options = self.common.copy()
-        if args[0] != 'copyto':
+        if args[0] not in ('copyto', 'md5sum', 'rc'):
             options.extend(["--exclude", "/" + OWNER, "--exclude", f"/{CONTROL}/**"])
+            if self.exclude_shared and not (self.shared and args[0] == 'lsjson' and args[1] == self.remote):
+                options.extend(["--exclude", "/" + SHARED, "--exclude", f"/{SHARED}/**"])
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         latest = {}
         errors = []
-        import tempfile
         with tempfile.TemporaryFile(mode="w+b") as output:
             process = subprocess.Popen([self.executable, *args, *options, "-vv", "--dump", "headers",
                                        "--use-json-log", "--stats", "1s"],
@@ -162,16 +191,22 @@ class Bisync:
             relative = PurePosixPath(name)
             if relative.is_absolute() or ".." in relative.parts or "\\" in name:
                 raise ValueError("Unsafe migration filename.")
-            if os.name == "nt":
-                relative = PurePosixPath(name.replace(":", "\uff1a"))
-            target = recovery.joinpath(*relative.parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            source = str(self.local / name) if preference == 'cloud' else f"{self.remote}/{name}"
-            self.command("copyto", source, str(target))
-            import hashlib
-            with target.open('rb') as backup:
-                if hashlib.file_digest(backup,'md5').hexdigest() != losing[name]['Hashes']['md5']:
-                    raise Risk('备份校验失败或源文件已变化，取消覆盖。')
+            # Use Rclone's logical name for encoded paths, including Windows.
+            # String concatenation avoids treating a filename like a:b as a drive.
+            source = f"{self.local}/{name}" if preference == 'cloud' else f"{self.remote}/{name}"
+            if self.shared or self.ntfs_encoding or os.name == 'nt':
+                target = f"{recovery}/{name}"
+                self.command('copyto', source, target)
+                checksum = self.command('md5sum', target).split()[0]
+            else:
+                target = recovery.joinpath(*relative.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self.command('copyto', source, str(target))
+                import hashlib
+                with target.open('rb') as backup:
+                    checksum = hashlib.file_digest(backup, 'md5').hexdigest()
+            if checksum != losing[name]['Hashes']['md5']:
+                raise Risk('备份校验失败或源文件已变化，取消覆盖。')
         self.execute(initial=True, preference=preference)
         self.command("check", str(self.local), self.remote)
 
@@ -181,31 +216,87 @@ class Bisync:
                 "--workdir", str(self.state), "--backup-dir1", str(recovery),
                 "--check-access", "--check-filename", MARKER,
                 "--resilient", "--recover", "--max-lock", "2m"]
+        if self.shared_handoff and not initial:
+            args += ['--max-delete', str(self.handoff_max_delete)]
         if initial:
             # Both directions were backed up explicitly; don't create a second copy.
             del args[args.index('--backup-dir1'):args.index('--backup-dir1')+2]
             args += ["--resync", "--resync-mode", "path2" if preference == "cloud" else "path1"]
         self.command(*args)
 
+    def review(self, approval, preference):
+        # Avoid reading every local file twice for low-risk incremental runs.
+        hashes = not self.status_file.exists() or bool(approval)
+        left = self.inventory(self.local, hashes)
+        right = self.inventory(self.remote, hashes)
+        try:
+            conflicts = guard(self, left, right, approval, preference)
+        except Risk as risk:
+            if not risk.plan or hashes:
+                raise
+            # Only plans requiring consent need content fingerprints.
+            guard(self, self.inventory(self.local, True), self.inventory(self.remote, True), approval)
+            raise Risk('检查期间清单发生变化，请等待文件稳定后重试。')
+        return conflicts, left if preference == 'cloud' else right
+
+    def run_shared(self, approval, preference):
+        if not self.local.is_dir() or self.local.resolve() != self.local:
+            raise Risk('共享 NTFS 同步目录缺失或被重定向。')
+        cfg_version = subprocess.check_output([self.executable, 'version'], text=True).splitlines()[0]
+        if cfg_version != 'rclone v'+RCLONE_VERSION:
+            raise Risk('共享历史需要与现有格式匹配的 Rclone 1.76.0。')
+        # Rclone adds encoding to root paths too, so require roots that can be
+        # passed unchanged to either platform's local backend.
+        for base in (self.local, self.root):
+            for part in base.parts[1:]:
+                if (part.endswith((' ', '.', '．')) or
+                        any(char in '<>:"?*|\\／＜＞＂：？＊｜＼‛' or ord(char)<32 or 0x2400<=ord(char)<=0x2421 or 0xd800<=ord(char)<=0xdfff for char in part)):
+                    raise Risk('共享模式要求同步根目录和程序数据目录路径使用普通 Windows 兼容名称。')
+        history = SharedHistory(self)
+        history.validate_location()
+        history.directory.mkdir(exist_ok=True)
+        with local_lock(history.directory):
+            self.report()
+            if not self.cos.acquire(self.owner, self.cloud_lock):
+                self.outcome = 'busy'
+                return
+            try:
+                history.load()
+                work = Path(tempfile.mkdtemp(prefix='shared-bisync-', dir=self.root/'Cache'))
+                begun = committed = False
+                try:
+                    history.stage(work)
+                    conflicts, losing = self.review(approval, preference)
+                    history.validate_location()
+                    # From this point onward, an interruption must freeze the previous
+                    # history. Never run a later system against a stale successful pair.
+                    begun = True
+                    history.begin()
+                    if not self.status_file.exists():
+                        if not self.demo:
+                            self.retire_old_clients()
+                        self.initialize(conflicts, preference, losing)
+                    else:
+                        self.execute()
+                    history.commit()
+                    committed = True
+                finally:
+                    if not begun or committed:
+                        shutil.rmtree(work)
+                trim_recovery(self.root, self.settings['recovery_days'], self.settings['recovery_mib'])
+            finally:
+                self.cos.release(self.owner, self.cloud_lock)
+
     def run(self, approval='', preference=''):
+        if self.shared:
+            return self.run_shared(approval, preference)
         identity, owner_id = check_identity(self)
         self.report()
         if not self.cos.acquire(self.owner, self.cloud_lock):
             self.outcome = 'busy'
             return
         try:
-            # Avoid reading every local file twice for low-risk incremental runs.
-            hashes = not self.status_file.exists() or bool(approval)
-            left = self.inventory(self.local, hashes)
-            right = self.inventory(self.remote, hashes)
-            try:
-                conflicts = guard(self, left, right, approval, preference)
-            except Risk as risk:
-                if not risk.plan or hashes:
-                    raise
-                # Only plans requiring consent need content fingerprints.
-                guard(self, self.inventory(self.local, True), self.inventory(self.remote, True), approval)
-                raise Risk('检查期间清单发生变化，请等待文件稳定后重试。')
+            conflicts, losing = self.review(approval, preference)
             if check_identity(self)[0] != identity:
                 raise Risk('检查期间目录发生变化。')
             owner = self.local/OWNER
@@ -215,7 +306,7 @@ class Bisync:
             if not self.status_file.exists():
                 if not self.demo:
                     self.retire_old_clients()
-                self.initialize(conflicts, preference, left if preference == "cloud" else right)
+                self.initialize(conflicts, preference, losing)
                 save(self.status_file, identity)
             else:
                 self.execute()

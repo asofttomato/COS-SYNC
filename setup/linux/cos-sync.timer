@@ -1,0 +1,12 @@
+[Unit]
+Description=COS-SYNC periodic synchronization
+ConditionPathExists=/usr/lib/cos-sync/core/worker.py
+ConditionPathExists=!/run/cos-sync-package-transition
+
+[Timer]
+OnActiveSec=240min
+OnUnitInactiveSec=240min
+Unit=cos-sync.service
+
+[Install]
+WantedBy=timers.target

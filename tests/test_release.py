@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import app_config as cfg
 import deploy
@@ -76,9 +76,9 @@ class Migration(unittest.TestCase):
         self.assertEqual(new['cloud'],self.old['cloud'])
         self.assertTrue((self.state/'identity.json').is_file())
         self.assertEqual(before,self.conf.read_bytes())
-        with patch.object(cfg,'VERSION','3.0.1'):
-            self.assertEqual(deploy.activate(self.root,self.windows),'3.0.0')
-            self.assertEqual(cfg.load(self.root),{**new,'release':'3.0.1'})
+        with patch.object(cfg,'VERSION','3.1.1'):
+            self.assertEqual(deploy.activate(self.root,self.windows),'3.1.0')
+            self.assertEqual(cfg.load(self.root),{**new,'release':'3.1.1'})
         with self.assertRaises(ValueError):
             deploy.activate(self.root,self.windows)
         self.assertEqual(before,self.conf.read_bytes())
@@ -109,8 +109,53 @@ class Migration(unittest.TestCase):
         self.assertTrue(c['paused'])
         self.assertFalse(c['cloud']['bucket'])
 
+    def test_310_upgrade_preserves_existing_shared_profile(self):
+        deploy.activate(self.root,self.windows)
+        old=cfg.load(self.root)
+        old.update(release='3.0.0',paused=False,shared_ntfs=True)
+        save(self.config/'desktop.json',old)
+        before={p.name:p.read_bytes() for p in self.state.iterdir()}
+        credentials=self.conf.read_bytes()
+        self.assertEqual(deploy.activate(self.root,self.windows),'3.0.0')
+        self.assertEqual(cfg.load(self.root),{**old,'release':'3.1.0'})
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.state.iterdir()})
+        self.assertEqual(credentials,self.conf.read_bytes())
+
+    def test_uninstall_and_reinstall_keep_configuration_and_history(self):
+        deploy.activate(self.root,self.windows)
+        data=self.local/'important.txt'
+        data.write_text('keep')
+        old=cfg.load(self.root)
+        save(self.config/'desktop.json',{**old,'paused':False})
+        with patch.object(cfg,'ROOT',self.root),patch.object(cfg,'INSTALLED',True):
+            deploy.uninstall(self.root,self.windows)
+            self.windows.uninstall.assert_called_once()
+        self.assertTrue((self.config/'uninstalled.json').is_file())
+        self.assertEqual(data.read_text(),'keep')
+        self.assertTrue((self.state/'identity.json').is_file())
+        self.assertEqual(deploy.activate(self.root,self.windows),'3.1.0')
+        self.assertFalse((self.config/'uninstalled.json').exists())
+        self.assertEqual(cfg.load(self.root),{**old,'paused':True})
+        self.assertEqual(data.read_text(),'keep')
+
+    def test_standard_uninstall_registration(self):
+        app=self.root/'test-version'
+        app.mkdir()
+        (app/'COS-Setup.exe').write_bytes(b'fixture')
+        registry=MagicMock()
+        registry.REG_SZ=1
+        registry.REG_DWORD=4
+        with patch.object(cfg,'APP',app),patch.object(deploy,'winreg',registry,create=True):
+            deploy.Windows(self.root).register()
+        self.assertEqual((self.root/deploy.UNINSTALLER).read_bytes(),b'fixture')
+        values={call.args[1]:call.args[4] for call in registry.SetValueEx.call_args_list}
+        self.assertEqual(values['DisplayVersion'],'3.1.0')
+        self.assertEqual(values['InstallLocation'],str(self.root))
+        self.assertIn('COS-Uninstall.exe',values['UninstallString'])
+        self.assertIn('--uninstall',values['UninstallString'])
+
     def test_task_script_retargets(self):
-        with patch('app_scheduler.ps') as ps,patch('app_scheduler.set_app_autostart'):
+        with patch('app_scheduler.ps') as ps,patch('app_scheduler.set_app_autostart'),patch('deploy.Windows.register'):
             deploy.Windows(self.root).apply(self.old)
             text=ps.call_args.args[0]
             self.assertIn('Set-ScheduledTask',text)
